@@ -8,6 +8,21 @@ This package implements the [libdns interfaces](https://github.com/libdns/libdns
 
 To authenticate you need to supply a Bunny.net [API Key](https://dash.bunny.net/account/settings).
 
+### Scoped API keys
+
+Bunny.net [scoped API keys](https://bunny.net/docs/api-reference/scoped-api-keys) can be limited to selected DNS zones. Such a key cannot list or search zones, which this provider normally does to find the zone of a domain. Set `ZoneIDs` to the IDs of the zones the key may manage: the provider then fetches those zones by ID and never lists zones.
+
+```go
+provider := &bunny.Provider{
+	AccessKey: apiKey,
+	ZoneIDs:   []int{12345},
+}
+```
+
+Grant the key `DnsZone.Read` and `DnsZone.Update`, limited to these zones. The zone ID is shown in the URL of the zone in the Bunny.net dashboard.
+
+Requests for a domain outside the configured zones fail. Every configured zone must be readable by the key: if one of them cannot be fetched (deleted, or not allowed for the key), all requests fail until it is removed from `ZoneIDs`.
+
 ## Example
 
 Here's a minimal example of how to get all DNS records for zone. See also: [provider_test.go](https://github.com/libdns/bunny/blob/master/provider_test.go)
