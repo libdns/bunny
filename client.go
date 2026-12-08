@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -43,6 +44,36 @@ type bunnyRecord struct {
 	Port     int32  `json:"Port,omitempty"`
 }
 
+// apiURL returns the base URL of the Bunny API. It can be overridden in
+// tests via the provider's unexported apiBase field.
+func (p *Provider) apiURL() string {
+	if p.apiBase != "" {
+		return p.apiBase
+	}
+	return "https://api.bunny.net"
+}
+
+// apiError is returned for non-2xx responses from the Bunny API.
+type apiError struct {
+	StatusCode int
+}
+
+func (e *apiError) Error() string {
+	return fmt.Sprintf("%s (%d)", http.StatusText(e.StatusCode), e.StatusCode)
+}
+
+// withListHint explains a 403 on the zone list or search endpoints: API keys
+// limited to selected DNS zones are not allowed to list zones. Other causes
+// (a missing permission, a blocked IP) also give 403, so the hint is
+// conditional. A 401 means the key itself is invalid, so it gets no hint.
+func withListHint(err error) error {
+	var apiErr *apiError
+	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusForbidden {
+		return fmt.Errorf("listing DNS zones: %w (if this API key is limited to selected DNS zones, set ZoneIDs)", err)
+	}
+	return err
+}
+
 func (p *Provider) doRequest(request *http.Request) ([]byte, error) {
 	request.Header.Add("accept", "application/json")
 	request.Header.Add("AccessKey", p.AccessKey)
@@ -52,12 +83,12 @@ func (p *Provider) doRequest(request *http.Request) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer response.Body.Close()
 
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return nil, fmt.Errorf("%s (%d)", http.StatusText(response.StatusCode), response.StatusCode)
+		return nil, &apiError{StatusCode: response.StatusCode}
 	}
 
-	defer response.Body.Close()
 	data, err := io.ReadAll(response.Body)
 	if err != nil {
 		return nil, err
@@ -69,14 +100,14 @@ func (p *Provider) doRequest(request *http.Request) ([]byte, error) {
 func (p *Provider) getAllZones(ctx context.Context) ([]bunnyZone, error) {
 	p.log("fetching all zones")
 
-	req, err := http.NewRequestWithContext(ctx, "GET", "https://api.bunny.net/dnszone", nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", p.apiURL()+"/dnszone", nil)
 	if err != nil {
 		return nil, err
 	}
 
 	data, err := p.doRequest(req)
 	if err != nil {
-		return nil, err
+		return nil, withListHint(err)
 	}
 
 	result := getAllZonesResponse{}
@@ -97,10 +128,18 @@ func (p *Provider) getZone(ctx context.Context, domain string) (bunnyZone, error
 		return bunnyZone{}, fmt.Errorf("domain is an empty string")
 	}
 
-	// If we already got the zone info, reuse it
 	if p.zones == nil {
 		p.zones = make(map[string]bunnyZone)
 	}
+
+	// With ZoneIDs, resolve against the configured zones only, never against
+	// zones cached from an earlier unrestricted lookup. The zones themselves
+	// are cached by ID, so this costs no extra requests.
+	if p.ZoneIDs != nil {
+		return p.getConfiguredZone(ctx, domain)
+	}
+
+	// If we already got the zone info, reuse it
 	if zone, ok := p.zones[domain]; ok {
 		return zone, nil
 	}
@@ -115,14 +154,14 @@ func (p *Provider) getZone(ctx context.Context, domain string) (bunnyZone, error
 	// The API can only return up to 1000 records. So we need to search for the
 	// apex domain to be safe and then filter from there to get an exact result.
 	req, err := http.NewRequestWithContext(ctx, "GET",
-		fmt.Sprintf("https://api.bunny.net/dnszone?search=%s", url.QueryEscape(zone)), nil)
+		fmt.Sprintf("%s/dnszone?search=%s", p.apiURL(), url.QueryEscape(zone)), nil)
 	if err != nil {
 		return bunnyZone{}, err
 	}
 
 	data, err := p.doRequest(req)
 	if err != nil {
-		return bunnyZone{}, err
+		return bunnyZone{}, withListHint(err)
 	}
 
 	result := getAllZonesResponse{}
@@ -130,12 +169,19 @@ func (p *Provider) getZone(ctx context.Context, domain string) (bunnyZone, error
 		return bunnyZone{}, err
 	}
 
-	// Get all possible parent domains to check
-	zoneGuesses := getBaseDomainNameGuesses(domain)
+	if match, ok := p.matchZone(domain, result.Zones); ok {
+		return match, nil
+	}
 
+	return bunnyZone{}, fmt.Errorf("zone not found for domain: %s", zone)
+}
+
+// matchZone picks the most specific zone that contains domain and caches it.
+// The caller must hold zonesMu.
+func (p *Provider) matchZone(domain string, zones []bunnyZone) (bunnyZone, bool) {
 	// Iterate through domain guesses (most specific to least specific)
-	for _, zoneGuess := range zoneGuesses {
-		for _, zone := range result.Zones {
+	for _, zoneGuess := range getBaseDomainNameGuesses(domain) {
+		for _, zone := range zones {
 			if strings.EqualFold(zone.Domain, zoneGuess) {
 				if len(domain) > len(zone.Domain) {
 					zone.nameBase = strings.ToLower(domain[:len(domain)-len(zone.Domain)-1])
@@ -149,12 +195,102 @@ func (p *Provider) getZone(ctx context.Context, domain string) (bunnyZone, error
 				// cache this zone for possible reuse
 				p.zones[domain] = zone
 
-				return zone, nil
+				return zone, true
 			}
 		}
 	}
 
-	return bunnyZone{}, fmt.Errorf("zone not found for domain: %s", zone)
+	return bunnyZone{}, false
+}
+
+// getConfiguredZone resolves domain against the configured ZoneIDs only. It
+// never lists or searches zones, so it works with API keys that are limited
+// to selected DNS zones. The caller must hold zonesMu.
+func (p *Provider) getConfiguredZone(ctx context.Context, domain string) (bunnyZone, error) {
+	if len(p.ZoneIDs) == 0 {
+		return bunnyZone{}, fmt.Errorf("ZoneIDs is set but empty, so no zone is allowed for domain %s", domain)
+	}
+
+	zones, err := p.getConfiguredZones(ctx)
+	if err != nil {
+		return bunnyZone{}, err
+	}
+
+	if match, ok := p.matchZone(domain, zones); ok {
+		return match, nil
+	}
+
+	configured := make([]string, len(zones))
+	for i, zone := range zones {
+		configured[i] = fmt.Sprintf("%d=%s", zone.ID, zone.Domain)
+	}
+	return bunnyZone{}, fmt.Errorf("domain %s is not in any configured zone (%s)",
+		domain, strings.Join(configured, ", "))
+}
+
+// getConfiguredZones fetches every configured zone by ID, once per provider.
+// A zone that cannot be fetched is an error rather than skipped: skipping it
+// could route a name to a less specific parent zone. The caller must hold
+// zonesMu.
+func (p *Provider) getConfiguredZones(ctx context.Context) ([]bunnyZone, error) {
+	if p.zonesByID == nil {
+		p.zonesByID = make(map[int]bunnyZone)
+	}
+
+	zones := make([]bunnyZone, 0, len(p.ZoneIDs))
+	seen := make(map[int]bool, len(p.ZoneIDs))
+	for _, id := range p.ZoneIDs {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+
+		zone, ok := p.zonesByID[id]
+		if !ok {
+			var err error
+			zone, err = p.getZoneByID(ctx, id)
+			if err != nil {
+				return nil, err
+			}
+			p.zonesByID[id] = zone
+		}
+		zones = append(zones, zone)
+	}
+
+	return zones, nil
+}
+
+func (p *Provider) getZoneByID(ctx context.Context, id int) (bunnyZone, error) {
+	if id <= 0 {
+		return bunnyZone{}, fmt.Errorf("invalid zone ID %d", id)
+	}
+
+	p.log(fmt.Sprintf("fetching configured zone ID %d", id))
+
+	req, err := http.NewRequestWithContext(ctx, "GET",
+		fmt.Sprintf("%s/dnszone/%d", p.apiURL(), id), nil)
+	if err != nil {
+		return bunnyZone{}, err
+	}
+
+	data, err := p.doRequest(req)
+	if err != nil {
+		return bunnyZone{}, fmt.Errorf("fetching configured zone ID %d: %w", id, err)
+	}
+
+	zone := bunnyZone{}
+	if err := json.Unmarshal(data, &zone); err != nil {
+		return bunnyZone{}, fmt.Errorf("fetching configured zone ID %d: %w", id, err)
+	}
+	zone.Domain = unFQDN(zone.Domain)
+	if zone.ID != id || zone.Domain == "" {
+		return bunnyZone{}, fmt.Errorf("fetching configured zone ID %d: unexpected response (ID %d, domain %q)",
+			id, zone.ID, zone.Domain)
+	}
+
+	p.log(fmt.Sprintf("configured zone ID %d is %s", id, zone.Domain))
+
+	return zone, nil
 }
 
 // getBaseDomainNameGuesses returns a slice of possible parent domain names
@@ -180,7 +316,7 @@ func (p *Provider) getDNSRecords(ctx context.Context, zone bunnyZone) ([]bunnyRe
 	p.log(fmt.Sprintf("fetching all records in zone %s", zone.Domain))
 
 	req, err := http.NewRequestWithContext(ctx, "GET",
-		fmt.Sprintf("https://api.bunny.net/dnszone/%d", zone.ID), nil)
+		fmt.Sprintf("%s/dnszone/%d", p.apiURL(), zone.ID), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -236,7 +372,7 @@ func (p *Provider) createRecord(ctx context.Context, zone bunnyZone, record libd
 	}
 
 	req, err := http.NewRequestWithContext(ctx, "PUT",
-		fmt.Sprintf("https://api.bunny.net/dnszone/%d/records", zone.ID), bytes.NewBuffer(reqBuffer))
+		fmt.Sprintf("%s/dnszone/%d/records", p.apiURL(), zone.ID), bytes.NewBuffer(reqBuffer))
 	if err != nil {
 		return nil, err
 	}
@@ -278,7 +414,7 @@ func (p *Provider) updateRecord(ctx context.Context, zone bunnyZone, record libd
 	}
 
 	req, err := http.NewRequestWithContext(ctx, "POST",
-		fmt.Sprintf("https://api.bunny.net/dnszone/%d/records/%d", zone.ID, id), bytes.NewBuffer(reqBuffer))
+		fmt.Sprintf("%s/dnszone/%d/records/%d", p.apiURL(), zone.ID, id), bytes.NewBuffer(reqBuffer))
 	if err != nil {
 		return err
 	}
@@ -316,7 +452,7 @@ func (p *Provider) deleteRecord(ctx context.Context, zone bunnyZone, record libd
 	}
 
 	req, err := http.NewRequestWithContext(ctx, "DELETE",
-		fmt.Sprintf("https://api.bunny.net/dnszone/%d/records/%d", zone.ID, matchingRecords[0].ID), nil)
+		fmt.Sprintf("%s/dnszone/%d/records/%d", p.apiURL(), zone.ID, matchingRecords[0].ID), nil)
 	if err != nil {
 		return err
 	}
